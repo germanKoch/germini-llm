@@ -7,7 +7,10 @@ authors = [
     { name = "germankochnev", email = "kochgerm@gmail.com" }
 ]
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "numpy>=2.5.5",
+    "torch>=2.15.0",
+]
 
 [project.scripts]
 germini-llm = "germini_llm:main"

@@ -16,6 +16,46 @@
 
 Для предобучения возьмём TinyStories — короткие англоязычные рассказы с простым словарём. Такой корпус позволяет оценивать продолжения текста даже у маленьких моделей. Зафиксируем ревизию датасета, обучим токенизатор только на обучающей части, проверим пересечения с валидацией по хешам рассказов. Между рассказами поставим токен конца текста (EOS) и упакуем их в блоки по 512 токенов. Инструкции для агента тоже будут на английском. [Датасет TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) · [Статья авторов](https://arxiv.org/abs/2305.07759)
 
+## Локальная проверка слоёв на PyTorch
+
+Установи зависимости из `uv.lock` и запусти один шаг на CPU. В примере уменьшены размеры модели, чтобы проверить градиенты за несколько секунд. `ModelConfig()` без аргументов задаёт архитектуру из таблицы выше.
+
+```sh
+uv sync --locked
+uv run python - <<'PY'
+import torch
+from germini_llm.model import GerminiLM, ModelConfig
+
+config = ModelConfig(vocab_size=64, max_seq_len=16, d_model=32,
+                     num_layers=2, num_heads=4, expert_hidden_dim=64)
+model = GerminiLM(config)
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+tokens = torch.randint(config.vocab_size, (2, 16))
+out = model(tokens, labels=tokens)
+out.loss.backward()
+optimizer.step()
+print(out.lm_loss.item(), out.aux_loss.item(), out.expert_counts.tolist())
+PY
+```
+
+`labels` содержит исходную последовательность. Модель сама сдвигает цели на один токен. `lm_loss` показывает кросс-энтропию, `aux_loss` — потери балансировки до умножения на коэффициент. В `expert_counts` каждому слою соответствует строка. Для этого батча сумма каждой строки равна 64 назначениям (2 последовательности × 16 токенов × 2 эксперта). Проверки каузальности, RoPE, маршрутизации и градиентов запускаются командой `uv run python -m unittest discover -s tests`.
+
+### Маршрутизация экспертов и компиляция
+
+Образец для MoE-блока — Qwen3-30B-A3B. Линейный роутер вычисляет вероятности в FP32 через softmax. В нашей конфигурации он выбирает 2 из 4 экспертов и нормирует их веса до суммы 1. В оригинальной Qwen3 активны 8 из 128. Каждый выбранный эксперт применяет SwiGLU. [Конфигурация Qwen3](https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/main/config.json) · [Реализация MoE-блока Qwen3](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_moe/modeling_qwen3_moe.py)
+
+`SparseMoE` сортирует назначения по номеру эксперта. Размер списка всегда равен числу токенов, умноженному на `top_k`. Накопленные счётчики задают границы групп, в том числе пустых. Два вызова `grouped_mm` вычисляют объединённую проекцию `gate/up` и выходную проекцию `down`. Затем слой складывает взвешенные результаты по исходным позициям токенов. Параметры каждого эксперта хранятся отдельно и собираются в матрицы при вызове слоя. Для небольших проверок в FP64 используется `bmm` с выборкой матрицы на каждое назначение. [PyTorch grouped_mm](https://docs.pytorch.org/docs/2.15/generated/torch.nn.functional.grouped_mm.html)
+
+Чтобы повторить шаг из примера через TorchInductor, передай в `torch.compile` всю модель. Параметр `fullgraph=True` позволяет сразу обнаружить разрыв графа в прямом проходе.
+
+```python
+compiled = torch.compile(model, backend="inductor", fullgraph=True)
+optimizer.zero_grad(set_to_none=True)
+out = compiled(tokens, labels=tokens)
+out.loss.backward()
+optimizer.step()
+```
+
 ## Этапы проекта
 
 ### 1. Предобучение с нуля на PyTorch
