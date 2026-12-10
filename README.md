@@ -28,6 +28,43 @@ uv run --locked python scripts/download_pretrain_data.py
 
 Размер среза измеряем токенизатором SmolLM с одним EOS на документ. Последний документ каждого источника сохраняется целиком, поэтому фактическое число токенов может немного превысить ориентир. При смене токенизатора число токенов изменится. В `manifest.json` записаны ревизии, исходные файлы, число документов и токенов и контрольные суммы. При повторном запуске скрипт проверяет локальные копии. Папка с данными исключена из Git. [Токенизатор SmolLM](https://huggingface.co/HuggingFaceTB/cosmo2-tokenizer)
 
+### Как получить батч для предобучения
+
+После скачивания среза создай `PretrainDataset`. Конструктор читает поле `text` из Parquet-файлов выбранной части корпуса, токенизирует документы и добавляет `<eos>` после каждого. Все ID хранятся в оперативной памяти. Для валидации укажи `split="validation"`.
+
+```python
+from torch.utils.data import DataLoader
+from germini_llm.dataset import PretrainDataset
+
+train = PretrainDataset()
+tokens = next(iter(DataLoader(train, batch_size=4, shuffle=True)))
+print(tokens.shape)  # torch.Size([4, 512])
+```
+
+При `seq_len=512` первый блок содержит токены с индексами 0–511, второй — 511–1022. Передавай батч в модель как `model(tokens, labels=tokens)`. Модель сама сдвигает цели на один токен, поэтому в первом блоке предсказывает позиции 1–511, а во втором — 512–1022. Короткий остаток в конце выборки отбрасывается.
+
+### Как раздать блоки процессам FSDP2
+
+При запуске через `torchrun` каждый процесс токенизирует выборку один раз при создании датасета и держит свою копию в RAM. На текущем срезе массив ID для `train` занимает около 227 МиБ на процесс. После `torch.distributed.init_process_group()` каждый процесс создаёт `DistributedSampler`. Все сэмплеры строят одну перестановку индексов, и каждый выбирает из неё свою часть. [DistributedSampler в PyTorch](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.distributed.DistributedSampler)
+
+```python
+from torch.utils.data import DataLoader, DistributedSampler
+from germini_llm.dataset import PretrainDataset
+
+train = PretrainDataset()
+sampler = DistributedSampler(train, shuffle=True, seed=42, drop_last=True)
+loader = DataLoader(train, batch_size=4, sampler=sampler)
+
+for epoch in range(num_epochs):
+    sampler.set_epoch(epoch)
+    for tokens in loader:
+        tokens = tokens.to(device)
+        output = model(tokens, labels=tokens)
+        # Дальше идут backward() и шаг оптимизатора.
+```
+
+`set_epoch(epoch)` меняет порядок блоков между эпохами. Здесь `drop_last=True` у сэмплера отбрасывает до трёх блоков за эпоху, чтобы все процессы получили поровну, без повторов. В полном батче четыре процесса по четыре блока дают 16 последовательностей и 8176 целевых токенов до накопления градиентов.
+
 ## Локальная проверка слоёв на PyTorch
 
 Установи зависимости из `uv.lock` и запусти один шаг на CPU. В примере уменьшены размеры модели, чтобы проверить градиенты за несколько секунд. `ModelConfig()` без аргументов задаёт архитектуру из таблицы выше.
