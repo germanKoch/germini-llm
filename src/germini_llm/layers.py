@@ -37,11 +37,11 @@ class CausalSelfAttention(nn.Module):
         self.rope = RotaryEmbedding(self.head_dim, max_seq_len)
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor) -> Tensor: # x: b, t, d
         batch, length, width = x.shape
-        qkv = self.qkv(x).reshape(batch, length, 3, self.num_heads, self.head_dim)
-        query, key, value = qkv.unbind(dim=2)
-        context = F.scaled_dot_product_attention(
+        qkv = self.qkv(x).reshape(batch, length, 3, self.num_heads, self.head_dim) # b, t, 3, num_heads, head_dim
+        query, key, value = qkv.unbind(dim=2) # b, t, num_heads, head_dim
+        context = F.scaled_dot_product_attention( # transpose, потому что scaled_dot_product вдоль последних двух
             self.rope(query.transpose(1, 2)),
             self.rope(key.transpose(1, 2)),
             value.transpose(1, 2),
@@ -74,11 +74,11 @@ class SparseMoE(nn.Module):
             SwiGLU(d_model, hidden_dim) for _ in range(num_experts)
         )
 
-    def forward(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        tokens = x.reshape(-1, x.size(-1))
-        router_logits = self.router(tokens)
-        probabilities = F.softmax(router_logits, dim=-1, dtype=torch.float32)
-        weights, expert_ids = probabilities.topk(self.top_k, dim=-1)
+    def forward(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]: # b, t, d
+        tokens = x.reshape(-1, x.size(-1)) # b*t, d
+        router_logits = self.router(tokens) # b*t, num_expert
+        probabilities = F.softmax(router_logits, dim=-1, dtype=torch.float32) # b*t, num_expert
+        weights, expert_ids = probabilities.topk(self.top_k, dim=-1) # b*t, k
         # A top-1 gate keeps its probability so it still receives a language-model gradient.
         if self.top_k > 1:
             weights = weights / weights.sum(dim=-1, keepdim=True)
